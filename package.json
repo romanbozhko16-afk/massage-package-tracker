@@ -1,0 +1,10 @@
+{
+  "name": "massage-package-tracker",
+  "version": "1.0.0",
+  "description": "Massage package tracker and automated SMS receipts using Google Sheets, Apps Script, and Apple Shortcuts",
+  "private": true,
+  "scripts": {
+    "test": "node tests/test_script.js"
+  },
+  "license": "MIT"
+}
