@@ -1,14 +1,13 @@
 /**
- * Massage Package Tracker & SMS Automation (Google Sheets + Apple Shortcuts)
+ * Massage Package Tracker & SMS Automation (Google Sheets + Mobile Web Panel + Apple Shortcuts)
  *
  * Features:
- * - Supports couple & individual packages with up to 3 tracked service slots
- *   (default example: Her Body 8, His Body 8, Facial 4).
- * - Strict audit log (append-only Visit Log with Ref # numbers & VOID support).
- * - Automatic 6-month expiration date from package start date (timezone-safe).
- * - Automatic 2-month and 1-month reminder dispatch via daily iPhone Automation.
+ * - Built-in mobile-friendly Web App panel (add to iPhone Home Screen, zero Shortcuts required for daily visits).
+ * - Full Apple Shortcuts JSON API support (including silent daily 2-month & 1-month SMS reminders).
+ * - Default starter package pre-configured for Olga: 8 Her Body + 8 His Body + 4 Facial (6-month validity).
+ * - Strict append-only Visit Log with sequential Ref # numbers & VOID audit trail.
+ * - Calendar-safe date arithmetic (immune to DST and timezone drift).
  * - Duplicate tap protection (default 3 minutes per package + slot).
- * - Works cleanly with Apple Shortcuts (ordered menu items + deterministic map).
  */
 
 var SHEET_PACKAGES = 'Packages';
@@ -64,8 +63,9 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('Massage Tracker')
     .addItem('1. Setup / Repair Sheet', 'setupSpreadsheet')
-    .addItem('2. Show Shortcut Token', 'showTokenDialog')
+    .addItem('2. Show Token & iPhone Link', 'showTokenDialog')
     .addItem('3. Preview Due Reminders (Dry Run)', 'previewRemindersDialog')
+    .addItem('4. Enable Daily Email Reminder Check', 'enableDailyEmailCheckTrigger')
     .addToUi();
 }
 
@@ -82,21 +82,24 @@ function setupSpreadsheet() {
     var token = generateToken_(24);
     var settingsData = [
       ['Setting', 'Value', 'Description'],
-      ['Secret Token', token, 'Paste this exact token into your Apple Shortcuts'],
+      ['Secret Token', token, 'Auto-generated security key used by your iPhone panel and Shortcuts'],
       ['Therapist / Studio Name', '', 'Optional signature added at the end of SMS (e.g. Elena)'],
       ['Duplicate Lock (minutes)', 3, 'Blocks accidental double-tap on the same service within X minutes'],
       ['Package Duration (months)', 6, 'Default validity period from Start Date'],
       ['First Reminder (months before)', 2, 'Send first expiration reminder this many months before expiry'],
       ['Second Reminder (months before)', 1, 'Send second expiration reminder this many months before expiry'],
-      ['Email Copy For Reminders', '', 'Optional: therapist email to also receive a copy when reminders trigger'],
-      ['Timezone', tz, 'Timezone used for SMS dates and logs']
+      ['Email Copy For Reminders', '', 'Optional: therapist email for reminder alerts/copies'],
+      ['Timezone', tz, 'Timezone used for SMS dates and logs'],
+      ['Web App URL', '', 'Paste your deployed /exec URL here to auto-build the iPhone link below'],
+      ['iPhone Panel Link', '=IF(B10="","Deploy Web App first, then paste URL in B10",B10&"?token="&B2)', 'Open this link in Safari on iPhone -> Share -> Add to Home Screen']
     ];
     settingsSheet.getRange(1, 1, settingsData.length, 3).setValues(settingsData);
     styleHeader_(settingsSheet, 3);
     settingsSheet.setColumnWidth(1, 240);
-    settingsSheet.setColumnWidth(2, 260);
-    settingsSheet.setColumnWidth(3, 420);
+    settingsSheet.setColumnWidth(2, 340);
+    settingsSheet.setColumnWidth(3, 440);
     settingsSheet.setFrozenRows(1);
+    settingsSheet.getRange(11, 1, 1, 2).setBackground('#e3f2fd').setFontWeight('bold');
   }
 
   // 2. Packages sheet
@@ -121,11 +124,11 @@ function setupSpreadsheet() {
     pkgSheet.getRange(2, P_COL.START_DATE, 200, 2).setNumberFormat('yyyy-mm-dd');
     pkgSheet.getRange(2, P_COL.REM_2M, 200, 2).setNumberFormat('yyyy-mm-dd');
 
-    // Add starter example row for the couple's package (8 Her Body + 8 His Body + 4 Facial)
+    // Starter package pre-configured for Olga (8 Her Body + 8 His Body + 4 Facial)
     var todayStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
     pkgSheet.getRange(2, 1, 1, pkgHeaders.length).setValues([[
       'PKG-001',
-      'Client Name',
+      'Olga',
       '+15550000000',
       todayStr,
       '=IF(D2="","",EDATE(D2,VLOOKUP("Package Duration (months)",Settings!$A:$B,2,FALSE)))',
@@ -141,7 +144,7 @@ function setupSpreadsheet() {
       'Active',
       '',
       '',
-      'Replace Client Name and Phone before going live'
+      'Replace Phone (C2) with Olga\'s real number (or your own for testing first)'
     ]]);
 
     // Copy formulas down 20 rows so adding future clients is instant
@@ -155,13 +158,11 @@ function setupSpreadsheet() {
       pkgSheet.getRange(r, P_COL.S3_LEFT).setFormula('=IF(A' + r + '="","",MAX(0,O' + r + '-P' + r + '))');
     }
 
-    // Status dropdown validation
     var statusRule = SpreadsheetApp.newDataValidation()
       .requireValueInList(['Active', 'Paused', 'Completed', 'Expired'], true)
       .build();
     pkgSheet.getRange(2, P_COL.STATUS, 50, 1).setDataValidation(statusRule);
 
-    // Highlight remaining columns lightly for quick scanning
     pkgSheet.getRange(2, P_COL.S1_LEFT, 50, 1).setBackground('#e8f5e9');
     pkgSheet.getRange(2, P_COL.S2_LEFT, 50, 1).setBackground('#e8f5e9');
     pkgSheet.getRange(2, P_COL.S3_LEFT, 50, 1).setBackground('#e8f5e9');
@@ -202,9 +203,12 @@ function setupSpreadsheet() {
 function showTokenDialog() {
   var settings = getSettings_();
   var ui = SpreadsheetApp.getUi();
+  var linkLine = settings.webAppUrl
+    ? ('\n\niPhone Panel Link:\n' + settings.webAppUrl + '?token=' + settings.token)
+    : '\n\n(Paste your deployed Web App URL into Settings!B10 to generate the clickable iPhone Panel Link.)';
   ui.alert(
-    'Apple Shortcut Secret Token',
-    'Your Secret Token is:\n\n' + settings.token + '\n\nCopy this value into your Apple Shortcuts.',
+    'Shortcut Token & iPhone Link',
+    'Secret Token:\n' + settings.token + linkLine,
     ui.ButtonSet.OK
   );
 }
@@ -222,13 +226,75 @@ function previewRemindersDialog() {
   ui.alert('Reminders Due Today (' + res.reminders.length + ')', lines.join('\n\n---\n\n'), ui.ButtonSet.OK);
 }
 
+function enableDailyEmailCheckTrigger() {
+  var settings = getSettings_();
+  var ui = SpreadsheetApp.getUi();
+  if (!settings.emailCopy) {
+    ui.alert(
+      'Email Not Set',
+      'First enter your email address in Settings -> "Email Copy For Reminders" (cell B8), then run this again.',
+      ui.ButtonSet.OK
+    );
+    return;
+  }
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'dailyEmailReminderCheck') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('dailyEmailReminderCheck')
+    .timeBased()
+    .everyDays(1)
+    .atHour(10)
+    .create();
+
+  ui.alert(
+    'Daily Email Check Enabled',
+    'Every day around 10 AM, Google will check for due 2-month / 1-month reminders and email ' +
+      settings.emailCopy + ' if any client reminder has not been sent yet.',
+    ui.ButtonSet.OK
+  );
+}
+
+function dailyEmailReminderCheck() {
+  var settings = getSettings_();
+  if (!settings.emailCopy) return;
+  // Dry run so we do not mark reminders as sent before the SMS is actually dispatched
+  var res = processReminders_(new Date(), true);
+  if (!res.reminders.length) return;
+
+  var bodyLines = [
+    'The following massage package reminder SMS messages are due today:',
+    ''
+  ];
+  res.reminders.forEach(function (r) {
+    bodyLines.push('Client: ' + r.client + ' (' + r.package_id + ') | Phone: ' + r.phone + ' | Type: ' + r.type);
+    bodyLines.push('---');
+    bodyLines.push(r.message);
+    bodyLines.push('');
+  });
+  if (settings.webAppUrl) {
+    bodyLines.push('Open your iPhone Panel to send in one tap: ' + settings.webAppUrl + '?token=' + settings.token);
+  }
+  MailApp.sendEmail(
+    settings.emailCopy,
+    'Massage Package Reminder Due Today (' + res.reminders.length + ')',
+    bodyLines.join('\n')
+  );
+}
+
 // ============================================================================
-// WEB APP ENTRYPOINTS (APPLE SHORTCUTS)
+// WEB APP ENTRYPOINTS (MOBILE PANEL + APPLE SHORTCUTS JSON API)
 // ============================================================================
 
 function doGet(e) {
   var params = (e && e.parameter) ? e.parameter : {};
-  return jsonResponse_(handleRequest_(params, new Date()));
+  var hasApiCall = Boolean(params.action || params.cmd);
+  if (hasApiCall) {
+    return jsonResponse_(handleRequest_(params, new Date()));
+  }
+  return renderMobileApp_(String(params.token || '').trim());
 }
 
 function doPost(e) {
@@ -255,6 +321,49 @@ function doPost(e) {
     }
   }
   return jsonResponse_(handleRequest_(params, new Date()));
+}
+
+// Called directly from the Mobile Web Panel via google.script.run
+function webGetState(token) {
+  var settings = getSettings_();
+  if (!settings.token || String(token || '').trim() !== settings.token) {
+    return { ok: 'no', alert: 'Invalid or missing Secret Token.' };
+  }
+  var now = new Date();
+  var packages = getPackages_(now).filter(function (p) {
+    return p.status === 'Active';
+  });
+  var lastActiveMap = getLastActiveVisitMap_();
+  var dueReminders = processReminders_(now, true).reminders;
+  var dueByPkg = {};
+  dueReminders.forEach(function (r) {
+    dueByPkg[r.package_id] = r;
+  });
+
+  var pkgCards = packages.map(function (p) {
+    return {
+      id: p.id,
+      client: p.client,
+      phone: p.phone,
+      startStr: formatHumanDate_(p.startDate, settings.tz),
+      expStr: formatHumanDate_(p.expDate, settings.tz),
+      isExpired: p.isExpired,
+      slots: p.slots.filter(function (s) { return s.total > 0; }),
+      lastVisit: lastActiveMap[p.id] || null,
+      dueReminder: dueByPkg[p.id] || null
+    };
+  });
+
+  return {
+    ok: 'yes',
+    studioName: settings.studioName || 'Massage Package Tracker',
+    packages: pkgCards,
+    recentLogs: getRecentLogs_(6, settings.tz)
+  };
+}
+
+function webExecute(token, cmd) {
+  return handleRequest_({ token: token, cmd: cmd }, new Date());
 }
 
 function handleRequest_(params, now) {
@@ -300,6 +409,9 @@ function handleRequest_(params, now) {
       }
       if (op === 'undo') {
         return undoLastSession_(pkgId, now);
+      }
+      if (op === 'send_due_reminder') {
+        return sendDueReminderForPackage_(pkgId, now);
       }
       return {
         ok: 'no',
@@ -425,7 +537,6 @@ function logSession_(pkgId, slotNum, now) {
     };
   }
 
-  // Compute updated counts deterministically
   var newUsed = slot.used + 1;
   var newLeft = slot.total - newUsed;
   var updatedSlots = pkg.slots.map(function (s) {
@@ -548,7 +659,7 @@ function sendWelcome_(pkgId, now) {
     phone: pkg.phone,
     message: lines.join('\n'),
     ref: ref,
-    alert: 'Welcome & 6-month terms prepared for ' + pkg.client
+    alert: 'Welcome & 6-month terms ready for ' + pkg.client
   };
 }
 
@@ -589,7 +700,7 @@ function sendBalance_(pkgId, now) {
     send_sms: 'yes',
     phone: pkg.phone,
     message: lines.join('\n'),
-    alert: 'Balance summary prepared for ' + pkg.client
+    alert: 'Balance summary ready for ' + pkg.client
   };
 }
 
@@ -634,7 +745,6 @@ function undoLastSession_(pkgId, now) {
   logSheet.getRange(sheetRow, L_COL.NOTES).setValue(newNotes);
   SpreadsheetApp.flush();
 
-  // Compute updated balance after voiding
   var updatedSlots = pkg.slots.map(function (s) {
     if (s.num === voidSlotNum) {
       var u = Math.max(0, s.used - 1);
@@ -667,11 +777,26 @@ function undoLastSession_(pkgId, now) {
   };
 }
 
+function sendDueReminderForPackage_(pkgId, now) {
+  var res = processReminders_(now, false, pkgId);
+  if (!res.reminders.length) {
+    return { ok: 'no', send_sms: 'no', alert: 'No reminder is currently due for ' + pkgId + '.' };
+  }
+  var rem = res.reminders[0];
+  return {
+    ok: 'yes',
+    send_sms: 'yes',
+    phone: rem.phone,
+    message: rem.message,
+    alert: 'Reminder marked sent and SMS ready for ' + rem.client
+  };
+}
+
 // ============================================================================
 // AUTOMATIC 2-MONTH & 1-MONTH EXPIRATION REMINDERS
 // ============================================================================
 
-function processReminders_(now, dryRun) {
+function processReminders_(now, dryRun, onlyPkgId) {
   var settings = getSettings_();
   var packages = getPackages_(now);
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -682,6 +807,7 @@ function processReminders_(now, dryRun) {
   var dueList = [];
 
   packages.forEach(function (pkg) {
+    if (onlyPkgId && pkg.id !== onlyPkgId) return;
     if (pkg.status !== 'Active' || !pkg.phone || !pkg.expDate) return;
     if (sumLeft_(pkg.slots) <= 0) return;
 
@@ -743,6 +869,7 @@ function processReminders_(now, dryRun) {
       package_id: pkg.id,
       client: pkg.client,
       type: sendType,
+      label: eventLabel,
       phone: pkg.phone,
       message: fullMessage
     });
@@ -770,7 +897,7 @@ function processReminders_(now, dryRun) {
         expStr,
         'SENT',
         pkg.phone,
-        'Auto expiration reminder'
+        'Expiration reminder'
       ]);
 
       if (settings.emailCopy) {
@@ -781,7 +908,7 @@ function processReminders_(now, dryRun) {
             'Reminder SMS prepared for ' + pkg.client + ' (' + pkg.phone + '):\n\n' + fullMessage
           );
         } catch (mailErr) {
-          // Do not block SMS dispatch if email quota or address fails
+          // Do not block SMS dispatch if email fails
         }
       }
     }
@@ -799,6 +926,147 @@ function processReminders_(now, dryRun) {
 }
 
 // ============================================================================
+// MOBILE WEB PANEL (NO APPLE SHORTCUT REQUIRED FOR DAILY LOGGING)
+// ============================================================================
+
+function renderMobileApp_(initialToken) {
+  var safeToken = JSON.stringify(initialToken || '');
+  var html = [
+    '<!DOCTYPE html>',
+    '<html><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">',
+    '<meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-title" content="Massage Log">',
+    '<title>Massage Package Tracker</title>',
+    '<style>',
+    '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
+    'body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",Segoe UI,Roboto,sans-serif;background:#f4f6f8;color:#1b2430;max-width:520px;margin:0 auto}',
+    'h1{font-size:21px;margin:4px 0 14px;font-weight:700;letter-spacing:-0.3px}',
+    '.card{background:#fff;border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 2px 10px rgba(15,23,42,0.06)}',
+    '.pkg-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:12px}',
+    '.pkg-name{font-size:20px;font-weight:700}',
+    '.pkg-id{font-size:12px;color:#64748b;margin-top:2px}',
+    '.badge{font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;background:#e8f5e9;color:#1b5e20;white-space:nowrap}',
+    '.badge.exp{background:#ffebee;color:#b71c1c}',
+    '.slot{border:1px solid #e2e8f0;border-radius:12px;padding:12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px}',
+    '.slot-title{font-weight:600;font-size:15px}',
+    '.slot-meta{font-size:13px;color:#475569;margin-top:3px}',
+    '.bar{height:5px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:6px;width:140px;max-width:100%}',
+    '.bar-fill{height:100%;background:#0f766e;border-radius:999px}',
+    'button,.btn-link{border:0;border-radius:11px;font-size:14px;font-weight:600;padding:11px 14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}',
+    '.btn-primary{background:#0f766e;color:#fff;min-width:92px}',
+    '.btn-primary:disabled{background:#cbd5e1;color:#64748b;cursor:not-allowed}',
+    '.btn-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}',
+    '.btn-sec{background:#eef2f6;color:#1e293b;flex:1;min-width:120px;font-size:13px;padding:10px}',
+    '.btn-warn{background:#fff3cd;color:#854d0e;width:100%;margin-bottom:10px}',
+    '.btn-danger{background:#fee2e2;color:#991b1b;flex:1;min-width:120px;font-size:13px;padding:10px}',
+    '.sms-box{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:14px;padding:14px;margin-bottom:14px}',
+    '.sms-pre{white-space:pre-wrap;font-size:13px;background:#fff;border-radius:10px;padding:10px;border:1px solid #d1fae5;margin:10px 0;line-height:1.4}',
+    '.btn-sms{background:#007aff;color:#fff;width:100%;padding:13px;font-size:16px;margin-bottom:8px}',
+    '.alert{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:12px;border-radius:12px;margin-bottom:12px;font-size:14px}',
+    '.log-item{font-size:13px;padding:8px 0;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;gap:8px}',
+    '.log-item:last-child{border-bottom:0}',
+    '.void{text-decoration:line-through;color:#94a3b8}',
+    '.muted{color:#64748b;font-size:12px}',
+    'input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;margin:8px 0 12px}',
+    '</style></head><body>',
+    '<h1 id="title">Massage Package Tracker</h1>',
+    '<div id="alertArea"></div>',
+    '<div id="smsArea"></div>',
+    '<div id="mainArea"><div class="card">Loading packages...</div></div>',
+    '<script>',
+    'var TOKEN = ' + safeToken + ';',
+    'function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/\'/g,"&#39;");}',
+    'function showAlert(msg){document.getElementById("alertArea").innerHTML=msg?("<div class=\\"alert\\">"+esc(msg)+"</div>"):"";}',
+    'function showSms(res){',
+    '  if(!res||res.send_sms!=="yes"){document.getElementById("smsArea").innerHTML="";return;}',
+    '  var smsUrl="sms:"+encodeURIComponent(res.phone)+"?&body="+encodeURIComponent(res.message);',
+    '  var box=document.createElement("div");box.className="sms-box";',
+    '  box.innerHTML="<div style=\\"font-weight:700;color:#065f46\\">"+esc(res.alert||"SMS Ready")+"</div>"+',
+    '    "<div class=\\"sms-pre\\">"+esc(res.message)+"</div>"+',
+    '    "<a class=\\"btn-link btn-sms\\" target=\\"_top\\" href=\\""+smsUrl+"\\">Open in Messages (Send SMS)</a>"+',
+    '    "<button class=\\"btn-sec\\" style=\\"width:100%\\" id=\\"copyBtn\\">Copy SMS Text</button>";',
+    '  var area=document.getElementById("smsArea");area.innerHTML="";area.appendChild(box);',
+    '  document.getElementById("copyBtn").onclick=function(){if(navigator.clipboard){navigator.clipboard.writeText(res.message);this.textContent="Copied!";}};',
+    '  window.scrollTo({top:0,behavior:"smooth"});',
+    '}',
+    'function runCmd(cmd,confirmText){',
+    '  if(confirmText && !confirm(confirmText)) return;',
+    '  showAlert("");',
+    '  var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++)btns[i].disabled=true;',
+    '  google.script.run.withSuccessHandler(function(res){',
+    '    if(res.ok==="yes"){showSms(res);}else{showAlert(res.alert||"Action blocked.");}',
+    '    loadState();',
+    '  }).withFailureHandler(function(err){',
+    '    showAlert("Error: "+(err&&err.message?err.message:err));loadState();',
+    '  }).webExecute(TOKEN,cmd);',
+    '}',
+    'document.getElementById("mainArea").addEventListener("click",function(ev){',
+    '  var btn=ev.target.closest("button[data-cmd]");',
+    '  if(!btn||btn.disabled) return;',
+    '  runCmd(btn.getAttribute("data-cmd"),btn.getAttribute("data-confirm")||"");',
+    '});',
+    'function renderTokenPrompt(msg){',
+    '  showAlert(msg||"");',
+    '  document.getElementById("mainArea").innerHTML="<div class=\\"card\\"><div style=\\"font-weight:700\\">Enter Secret Token</div>"+',
+    '    "<div class=\\"muted\\" style=\\"margin-top:4px\\">Find it in Settings -> Secret Token (cell B2)</div>"+',
+    '    "<input id=\\"tokIn\\" placeholder=\\"Paste token here\\" value=\\""+esc(TOKEN)+"\\">"+',
+    '    "<button class=\\"btn-primary\\" style=\\"width:100%\\" id=\\"tokBtn\\">Open Panel</button></div>";',
+    '  document.getElementById("tokBtn").onclick=function(){TOKEN=document.getElementById("tokIn").value.trim();loadState();};',
+    '}',
+    'function loadState(){',
+    '  if(!TOKEN){renderTokenPrompt("");return;}',
+    '  google.script.run.withSuccessHandler(function(st){',
+    '    if(!st||st.ok!=="yes"){renderTokenPrompt(st?st.alert:"Unauthorized");return;}',
+    '    document.getElementById("title").textContent=st.studioName;',
+    '    var html="";',
+    '    if(!st.packages.length){html="<div class=\\"card\\">No active packages found in the Packages tab.</div>";}',
+    '    st.packages.forEach(function(p){',
+    '      html+="<div class=\\"card\\">";',
+    '      html+="<div class=\\"pkg-head\\"><div><div class=\\"pkg-name\\">"+esc(p.client)+"</div><div class=\\"pkg-id\\">"+esc(p.id)+" • "+esc(p.phone)+"</div></div>";',
+    '      html+="<div class=\\"badge"+(p.isExpired?" exp":"")+"\\">"+(p.isExpired?"Expired ":"Valid through ")+esc(p.expStr)+"</div></div>";',
+    '      if(p.dueReminder){',
+    '        html+="<button class=\\"btn-warn\\" data-cmd=\\"send_due_reminder|"+esc(p.id)+"|0\\" data-confirm=\\"Prepare "+esc(p.dueReminder.label)+" SMS for "+esc(p.client)+"?\\">Reminder Due: Send "+esc(p.dueReminder.label)+" SMS</button>";',
+    '      }',
+    '      p.slots.forEach(function(s){',
+    '        var pct=s.total>0?Math.round((s.left/s.total)*100):0;',
+    '        var disabled=(p.isExpired||s.left<=0)?" disabled":"";',
+    '        html+="<div class=\\"slot\\"><div><div class=\\"slot-title\\">"+esc(s.name)+"</div>"+',
+    '          "<div class=\\"slot-meta\\">"+s.left+" of "+s.total+" left ("+s.used+" used)</div>"+',
+    '          "<div class=\\"bar\\"><div class=\\"bar-fill\\" style=\\"width:"+pct+"%\\"></div></div></div>"+',
+    '          "<button class=\\"btn-primary\\""+disabled+" data-cmd=\\"log|"+esc(p.id)+"|"+s.num+"\\" data-confirm=\\"Log 1 "+esc(s.name)+" for "+esc(p.client)+"?\\">+1 Log</button></div>";',
+    '      });',
+    '      html+="<div class=\\"btn-row\\">";',
+    '      html+="<button class=\\"btn-sec\\" data-cmd=\\"balance|"+esc(p.id)+"|0\\">Balance SMS</button>";',
+    '      html+="<button class=\\"btn-sec\\" data-cmd=\\"welcome|"+esc(p.id)+"|0\\" data-confirm=\\"Send 6-month Welcome & Terms SMS to "+esc(p.client)+"?\\">Welcome (6-Mo)</button>";',
+    '      if(p.lastVisit){',
+    '        html+="<button class=\\"btn-danger\\" data-cmd=\\"undo|"+esc(p.id)+"|0\\" data-confirm=\\"Undo "+esc(p.lastVisit.ref)+" ("+esc(p.lastVisit.service)+")?\\">Undo "+esc(p.lastVisit.ref)+"</button>";',
+    '      }',
+    '      html+="</div></div>";',
+    '    });',
+    '    if(st.recentLogs&&st.recentLogs.length){',
+    '      html+="<div class=\\"card\\"><div style=\\"font-weight:700;margin-bottom:8px\\">Recent Activity</div>";',
+    '      st.recentLogs.forEach(function(l){',
+    '        var cls=l.status==="VOID"?" void":"";',
+    '        html+="<div class=\\"log-item"+cls+"\\"><div><strong>"+esc(l.ref)+"</strong> "+esc(l.event)+(l.session!=="-"?(" ("+esc(l.session)+")"):"")+"<div class=\\"muted\\">"+esc(l.client)+" • "+esc(l.when)+"</div></div><div class=\\"muted\\">"+esc(l.status)+"</div></div>";',
+    '      });',
+    '      html+="</div>";',
+    '    }',
+    '    document.getElementById("mainArea").innerHTML=html;',
+    '  }).withFailureHandler(function(err){',
+    '    showAlert("Connection error: "+(err&&err.message?err.message:err));',
+    '  }).webGetState(TOKEN);',
+    '}',
+    'loadState();',
+    '</script></body></html>'
+  ].join('\n');
+
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('Massage Package Tracker')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no');
+}
+
+// ============================================================================
 // DATA ACCESS & HELPERS
 // ============================================================================
 
@@ -813,6 +1081,7 @@ function getSettings_() {
     firstRemMonths: 2,
     secondRemMonths: 1,
     emailCopy: '',
+    webAppUrl: '',
     tz: ss.getSpreadsheetTimeZone() || 'America/Los_Angeles'
   };
   if (!sheet || sheet.getLastRow() < 2) return defaults;
@@ -830,6 +1099,7 @@ function getSettings_() {
   defaults.firstRemMonths = Number(map['First Reminder (months before)']) || 2;
   defaults.secondRemMonths = Number(map['Second Reminder (months before)']) || 1;
   defaults.emailCopy = String(map['Email Copy For Reminders'] || '').trim();
+  defaults.webAppUrl = String(map['Web App URL'] || '').trim();
   if (map['Timezone']) {
     defaults.tz = String(map['Timezone']).trim();
   }
@@ -941,6 +1211,30 @@ function getLastActiveVisitMap_() {
     };
   });
   return map;
+}
+
+function getRecentLogs_(limit, tz) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var logSheet = ss.getSheetByName(SHEET_LOG);
+  if (!logSheet || logSheet.getLastRow() < 2) return [];
+  var total = logSheet.getLastRow() - 1;
+  var count = Math.min(limit, total);
+  var startRow = logSheet.getLastRow() - count + 1;
+  var rows = logSheet.getRange(startRow, 1, count, 10).getValues();
+  var out = [];
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var r = rows[i];
+    var ts = parseDateVal_(r[L_COL.TIMESTAMP - 1]);
+    out.push({
+      ref: String(r[L_COL.REF - 1] || ''),
+      client: String(r[L_COL.CLIENT - 1] || ''),
+      event: String(r[L_COL.EVENT - 1] || ''),
+      session: String(r[L_COL.SESSION_NUM - 1] || '-'),
+      status: String(r[L_COL.STATUS - 1] || ''),
+      when: ts ? Utilities.formatDate(ts, tz, 'MMM d, h:mm a') : ''
+    });
+  }
+  return out;
 }
 
 function findRecentDuplicate_(pkgId, slotNum, now, dupMinutes) {
