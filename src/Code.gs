@@ -2,12 +2,14 @@
  * Massage Package Tracker & SMS Automation (Google Sheets + Mobile Web Panel + Apple Shortcuts)
  *
  * Features:
- * - Built-in mobile-friendly Web App panel (add to iPhone Home Screen, zero Shortcuts required for daily visits).
+ * - Built-in mobile-friendly Web App panel (Add to iPhone Home Screen).
+ * - Multi-service combo logging in ONE tap & ONE combined SMS
+ *   (e.g., Her + His, Her + Facial, His + Facial, All 3, or any single service).
  * - Full Apple Shortcuts JSON API support (including silent daily 2-month & 1-month SMS reminders).
- * - Default starter package pre-configured for Olga: 8 Her Body + 8 His Body + 4 Facial (6-month validity).
- * - Strict append-only Visit Log with sequential Ref # numbers & VOID audit trail.
+ * - Default starter package pre-configured for Olga: 8 Her Body + 8 His Body + 6 Facial (6-month validity).
+ * - Strict append-only Visit Log with sequential Ref # numbers & combo-aware VOID audit trail.
  * - Calendar-safe date arithmetic (immune to DST and timezone drift).
- * - Duplicate tap protection (default 3 minutes per package + slot).
+ * - Atomic duplicate tap protection (default 3 minutes per package + slot).
  */
 
 var SHEET_PACKAGES = 'Packages';
@@ -83,7 +85,7 @@ function setupSpreadsheet() {
     var settingsData = [
       ['Setting', 'Value', 'Description'],
       ['Secret Token', token, 'Auto-generated security key used by your iPhone panel and Shortcuts'],
-      ['Therapist / Studio Name', '', 'Optional signature added at the end of SMS (e.g. Elena)'],
+      ['Therapist / Studio Name', '', 'Optional signature added at the end of SMS (e.g. Daryna)'],
       ['Duplicate Lock (minutes)', 3, 'Blocks accidental double-tap on the same service within X minutes'],
       ['Package Duration (months)', 6, 'Default validity period from Start Date'],
       ['First Reminder (months before)', 2, 'Send first expiration reminder this many months before expiry'],
@@ -124,7 +126,7 @@ function setupSpreadsheet() {
     pkgSheet.getRange(2, P_COL.START_DATE, 200, 2).setNumberFormat('yyyy-mm-dd');
     pkgSheet.getRange(2, P_COL.REM_2M, 200, 2).setNumberFormat('yyyy-mm-dd');
 
-    // Starter package pre-configured for Olga (8 Her Body + 8 His Body + 4 Facial)
+    // Starter package pre-configured for Olga (8 Her Body + 8 His Body + 6 Facial)
     var todayStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
     pkgSheet.getRange(2, 1, 1, pkgHeaders.length).setValues([[
       'PKG-001',
@@ -138,13 +140,13 @@ function setupSpreadsheet() {
       'His Body Massage', 8,
       '=IF(A2="","",COUNTIFS(\'Visit Log\'!$B:$B,A2,\'Visit Log\'!$E:$E,2,\'Visit Log\'!$J:$J,"ACTIVE"))',
       '=IF(A2="","",MAX(0,K2-L2))',
-      'Facial Massage', 4,
+      'Facial Massage', 6,
       '=IF(A2="","",COUNTIFS(\'Visit Log\'!$B:$B,A2,\'Visit Log\'!$E:$E,3,\'Visit Log\'!$J:$J,"ACTIVE"))',
       '=IF(A2="","",MAX(0,O2-P2))',
       'Active',
       '',
       '',
-      'Replace Phone (C2) with Olga\'s real number (or your own for testing first)'
+      'Replace Phone (C2) with client phone number (or your own for testing first)'
     ]]);
 
     // Copy formulas down 20 rows so adding future clients is instant
@@ -358,7 +360,7 @@ function webGetState(token) {
     ok: 'yes',
     studioName: settings.studioName || 'Massage Package Tracker',
     packages: pkgCards,
-    recentLogs: getRecentLogs_(6, settings.tz)
+    recentLogs: getRecentLogs_(8, settings.tz)
   };
 }
 
@@ -395,11 +397,12 @@ function handleRequest_(params, now) {
     var parts = cmd.split('|');
     var op = parts[0];
     var pkgId = parts[1] || '';
-    var slotNum = parts[2] ? parseInt(parts[2], 10) : 0;
+    var slotParam = parts[2] || '';
 
     return withLock_(function () {
       if (op === 'log') {
-        return logSession_(pkgId, slotNum, now);
+        var slotNums = parseSlotNums_(slotParam);
+        return logSessions_(pkgId, slotNums, now);
       }
       if (op === 'welcome') {
         return sendWelcome_(pkgId, now);
@@ -456,6 +459,7 @@ function buildMenu_(now) {
   activePackages.forEach(function (pkg) {
     var prefix = multi ? (pkg.client + ' (' + pkg.id + '): ') : '';
 
+    // Single services
     pkg.slots.forEach(function (slot) {
       if (slot.total > 0) {
         var label;
@@ -471,6 +475,19 @@ function buildMenu_(now) {
       }
     });
 
+    // Multi-service combo shortcuts (only for non-expired packages with 2+ available slots)
+    if (!pkg.isExpired) {
+      var avail = pkg.slots.filter(function (s) { return s.total > 0 && s.left > 0; });
+      if (avail.length >= 2) {
+        var combos = buildSlotCombos_(avail);
+        combos.forEach(function (combo) {
+          var comboLabel = prefix + 'Log Combo: ' + combo.label;
+          items.push(comboLabel);
+          map[comboLabel] = 'log|' + pkg.id + '|' + combo.nums.join(',');
+        });
+      }
+    }
+
     var balLabel = prefix + 'Send Balance Summary';
     items.push(balLabel);
     map[balLabel] = 'balance|' + pkg.id + '|0';
@@ -481,7 +498,7 @@ function buildMenu_(now) {
 
     var lastVisit = lastActiveByPkg[pkg.id];
     if (lastVisit) {
-      var undoLabel = prefix + 'Undo Last (' + lastVisit.ref + ': ' + lastVisit.service + ')';
+      var undoLabel = prefix + 'Undo Last (' + lastVisit.label + ': ' + lastVisit.service + ')';
       items.push(undoLabel);
       map[undoLabel] = 'undo|' + pkg.id + '|0';
     }
@@ -494,7 +511,7 @@ function buildMenu_(now) {
   };
 }
 
-function logSession_(pkgId, slotNum, now) {
+function logSessions_(pkgId, slotNums, now) {
   var settings = getSettings_();
   var pkg = findPackageById_(pkgId, now);
   if (!pkg) {
@@ -513,59 +530,84 @@ function logSession_(pkgId, slotNum, now) {
       alert: 'Package expired on ' + formatHumanDate_(pkg.expDate, settings.tz) + '. Update Expiration Date in the sheet if you want to extend it.'
     };
   }
-
-  var slot = pkg.slots.filter(function (s) { return s.num === slotNum; })[0];
-  if (!slot || slot.total <= 0) {
+  if (!slotNums || !slotNums.length) {
     return { ok: 'no', send_sms: 'no', alert: 'Invalid service slot selected.' };
   }
-  if (slot.left <= 0) {
-    return {
-      ok: 'no',
-      send_sms: 'no',
-      alert: 'No sessions remaining for ' + slot.name + ' (' + slot.used + '/' + slot.total + ' used).'
-    };
+
+  // Atomic validation BEFORE writing a single row: all selected slots must exist, have balance, and pass duplicate lock
+  var selectedSlots = [];
+  for (var i = 0; i < slotNums.length; i++) {
+    var num = slotNums[i];
+    var slot = pkg.slots.filter(function (s) { return s.num === num; })[0];
+    if (!slot || slot.total <= 0) {
+      return { ok: 'no', send_sms: 'no', alert: 'Invalid service slot selected.' };
+    }
+    if (slot.left <= 0) {
+      return {
+        ok: 'no',
+        send_sms: 'no',
+        alert: 'No sessions remaining for ' + slot.name + ' (' + slot.used + '/' + slot.total + ' used).'
+      };
+    }
+    var dupCheck = findRecentDuplicate_(pkg.id, slot.num, now, settings.dupMinutes);
+    if (dupCheck) {
+      return {
+        ok: 'no',
+        send_sms: 'no',
+        alert: 'Duplicate blocked: ' + slot.name + ' was already logged ' + dupCheck.minutesAgo +
+          ' min ago (' + dupCheck.ref + '). Wait ' + settings.dupMinutes + ' min or check Visit Log.'
+      };
+    }
+    selectedSlots.push(slot);
   }
 
-  // Duplicate tap guard (same package + same slot within X minutes)
-  var dupCheck = findRecentDuplicate_(pkg.id, slot.num, now, settings.dupMinutes);
-  if (dupCheck) {
-    return {
-      ok: 'no',
-      send_sms: 'no',
-      alert: 'Duplicate blocked: ' + slot.name + ' was already logged ' + dupCheck.minutesAgo +
-        ' min ago (' + dupCheck.ref + '). Wait ' + settings.dupMinutes + ' min or check Visit Log.'
-    };
-  }
-
-  var newUsed = slot.used + 1;
-  var newLeft = slot.total - newUsed;
+  // Compute updated balances deterministically across all selected slots
+  var selectedMap = {};
+  selectedSlots.forEach(function (s) { selectedMap[s.num] = true; });
   var updatedSlots = pkg.slots.map(function (s) {
-    if (s.num === slot.num) {
-      return { num: s.num, name: s.name, total: s.total, used: newUsed, left: newLeft };
+    if (selectedMap[s.num]) {
+      var u = s.used + 1;
+      return { num: s.num, name: s.name, total: s.total, used: u, left: s.total - u };
     }
     return s;
   });
 
-  var ref = nextLogRef_();
-  var sessionStr = newUsed + ' of ' + slot.total;
+  var updatedByNum = {};
+  updatedSlots.forEach(function (s) { updatedByNum[s.num] = s; });
+
+  var startRefNum = nextLogRefNum_();
+  var refs = selectedSlots.map(function (_s, idx) {
+    return formatRefNum_(startRefNum + idx);
+  });
+  var comboNote = selectedSlots.length > 1 ? ('Combo: ' + refs.join('+')) : '';
   var snapshot = formatSnapshot_(updatedSlots);
   var expStr = formatHumanDate_(pkg.expDate, settings.tz);
 
+  var rowsToWrite = selectedSlots.map(function (s, idx) {
+    var updated = updatedByNum[s.num];
+    return [
+      refs[idx],
+      pkg.id,
+      now,
+      pkg.client,
+      s.num,
+      s.name,
+      updated.used + ' of ' + s.total,
+      snapshot,
+      expStr,
+      'ACTIVE',
+      pkg.phone,
+      comboNote
+    ];
+  });
+
   var logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
-  logSheet.appendRow([
-    ref,
-    pkg.id,
-    now,
-    pkg.client,
-    slot.num,
-    slot.name,
-    sessionStr,
-    snapshot,
-    expStr,
-    'ACTIVE',
-    pkg.phone,
-    ''
-  ]);
+  var insertRow = logSheet.getLastRow() + 1;
+  var needRows = insertRow + rowsToWrite.length - 1;
+  if (logSheet.getMaxRows && needRows > logSheet.getMaxRows()) {
+    logSheet.insertRowsAfter(logSheet.getMaxRows(), needRows - logSheet.getMaxRows());
+  }
+  logSheet.getRange(insertRow, 1, rowsToWrite.length, 12).setValues(rowsToWrite);
   SpreadsheetApp.flush();
 
   var totalLeft = sumLeft_(updatedSlots);
@@ -574,13 +616,25 @@ function logSession_(pkgId, slotNum, now) {
 
   var lines = [
     'Hi ' + pkg.client + '! Thank you for your visit today.',
-    '',
-    'Session recorded: ' + slot.name + ' (#' + newUsed + ' of ' + slot.total + ')',
-    'Date: ' + visitDateStr,
-    'Ref: ' + ref,
-    '',
-    'Remaining balance:'
+    ''
   ];
+
+  if (selectedSlots.length === 1) {
+    var singleSlot = updatedByNum[selectedSlots[0].num];
+    lines.push('Session recorded: ' + singleSlot.name + ' (#' + singleSlot.used + ' of ' + singleSlot.total + ')');
+  } else {
+    lines.push('Sessions recorded:');
+    selectedSlots.forEach(function (s) {
+      var u = updatedByNum[s.num];
+      lines.push('• ' + u.name + ' (#' + u.used + ' of ' + u.total + ')');
+    });
+  }
+
+  lines.push('Date: ' + visitDateStr);
+  lines.push('Ref: ' + refs.join(', '));
+  lines.push('');
+  lines.push('Remaining balance:');
+
   updatedSlots.forEach(function (s) {
     if (s.total > 0) {
       var suffix = s.left === 0 ? ' (completed)' : '';
@@ -595,13 +649,22 @@ function logSession_(pkgId, slotNum, now) {
   }
   appendSignature_(lines, settings.studioName);
 
+  var alertText;
+  if (selectedSlots.length === 1) {
+    var u0 = updatedByNum[selectedSlots[0].num];
+    alertText = 'Logged ' + u0.name + ' #' + u0.used + '/' + u0.total + ' (' + refs[0] + ')';
+  } else {
+    var names = selectedSlots.map(function (s) { return s.name; }).join(' + ');
+    alertText = 'Logged ' + names + ' (' + refs.join(', ') + ')';
+  }
+
   return {
     ok: 'yes',
     send_sms: 'yes',
     phone: pkg.phone,
     message: lines.join('\n'),
-    ref: ref,
-    alert: 'Logged ' + slot.name + ' #' + newUsed + '/' + slot.total + ' (' + ref + ')'
+    ref: refs.join(', '),
+    alert: alertText
   };
 }
 
@@ -733,29 +796,66 @@ function undoLastSession_(pkgId, now) {
     return { ok: 'no', send_sms: 'no', alert: 'No active visit found for ' + pkg.client + ' to undo.' };
   }
 
-  var sheetRow = targetIdx + 2;
-  var voidRef = String(data[targetIdx][L_COL.REF - 1]);
-  var voidSlotNum = Number(data[targetIdx][L_COL.SLOT_NUM - 1]);
-  var voidService = String(data[targetIdx][L_COL.EVENT - 1]);
-  var oldNotes = String(data[targetIdx][L_COL.NOTES - 1] || '');
-  var voidStamp = Utilities.formatDate(now, settings.tz, 'yyyy-MM-dd HH:mm');
-  var newNotes = (oldNotes ? oldNotes + ' | ' : '') + 'Voided on ' + voidStamp;
+  // If this visit was logged as part of a multi-service combo, undo all active rows in that combo together
+  var comboTag = extractComboTag_(data[targetIdx][L_COL.NOTES - 1]);
+  var indicesToVoid = [];
+  if (comboTag) {
+    for (var j = 0; j < data.length; j++) {
+      var rPkg = String(data[j][L_COL.PKG_ID - 1]).trim();
+      var rStatus = String(data[j][L_COL.STATUS - 1]).trim().toUpperCase();
+      var rSlot = Number(data[j][L_COL.SLOT_NUM - 1]);
+      if (rPkg === pkg.id && rStatus === 'ACTIVE' && rSlot >= 1 && rSlot <= 3 &&
+          extractComboTag_(data[j][L_COL.NOTES - 1]) === comboTag) {
+        indicesToVoid.push(j);
+      }
+    }
+  } else {
+    indicesToVoid.push(targetIdx);
+  }
 
-  logSheet.getRange(sheetRow, L_COL.STATUS).setValue('VOID');
-  logSheet.getRange(sheetRow, L_COL.NOTES).setValue(newNotes);
+  var voidStamp = Utilities.formatDate(now, settings.tz, 'yyyy-MM-dd HH:mm');
+  var voidedRefs = [];
+  var voidedServices = [];
+  var decrements = { 1: 0, 2: 0, 3: 0 };
+
+  indicesToVoid.forEach(function (idx) {
+    var sheetRow = idx + 2;
+    var ref = String(data[idx][L_COL.REF - 1]);
+    var slotNum = Number(data[idx][L_COL.SLOT_NUM - 1]);
+    var service = String(data[idx][L_COL.EVENT - 1]);
+    var oldNotes = String(data[idx][L_COL.NOTES - 1] || '');
+    var newNotes = (oldNotes ? oldNotes + ' | ' : '') + 'Voided on ' + voidStamp;
+
+    logSheet.getRange(sheetRow, L_COL.STATUS).setValue('VOID');
+    logSheet.getRange(sheetRow, L_COL.NOTES).setValue(newNotes);
+
+    voidedRefs.push(ref);
+    voidedServices.push(service);
+    decrements[slotNum] = (decrements[slotNum] || 0) + 1;
+  });
   SpreadsheetApp.flush();
 
   var updatedSlots = pkg.slots.map(function (s) {
-    if (s.num === voidSlotNum) {
-      var u = Math.max(0, s.used - 1);
+    var dec = decrements[s.num] || 0;
+    if (dec > 0) {
+      var u = Math.max(0, s.used - dec);
       return { num: s.num, name: s.name, total: s.total, used: u, left: s.total - u };
     }
     return s;
   });
 
   var expStr = formatHumanDate_(pkg.expDate, settings.tz);
+  var introLine;
+  if (voidedRefs.length === 1) {
+    introLine = 'Hi ' + pkg.client + '! Quick correction: entry ' + voidedRefs[0] +
+      ' (' + voidedServices[0] + ') was logged by mistake and has been removed.';
+  } else {
+    introLine = 'Hi ' + pkg.client + '! Quick correction: entries ' + voidedRefs.join(', ') +
+      ' (' + voidedServices.join(' + ') + ') were logged by mistake and have been removed.';
+  }
+
   var lines = [
-    'Hi ' + pkg.client + '! Quick correction: entry ' + voidRef + ' (' + voidService + ') was logged by mistake and has been removed.',
+    introLine,
     '',
     'Updated remaining balance:'
   ];
@@ -773,7 +873,7 @@ function undoLastSession_(pkgId, now) {
     send_sms: 'yes',
     phone: pkg.phone,
     message: lines.join('\n'),
-    alert: 'Undid ' + voidRef + ' (' + voidService + '). Correction SMS ready.'
+    alert: 'Undid ' + voidedRefs.join(', ') + ' (' + voidedServices.join(' + ') + '). Correction SMS ready.'
   };
 }
 
@@ -926,7 +1026,7 @@ function processReminders_(now, dryRun, onlyPkgId) {
 }
 
 // ============================================================================
-// MOBILE WEB PANEL (NO APPLE SHORTCUT REQUIRED FOR DAILY LOGGING)
+// MOBILE WEB PANEL (MULTI-SELECT & QUICK COMBOS FOR IPHONE)
 // ============================================================================
 
 function renderMobileApp_(initialToken) {
@@ -943,23 +1043,33 @@ function renderMobileApp_(initialToken) {
     'body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",Segoe UI,Roboto,sans-serif;background:#f4f6f8;color:#1b2430;max-width:520px;margin:0 auto}',
     'h1{font-size:21px;margin:4px 0 14px;font-weight:700;letter-spacing:-0.3px}',
     '.card{background:#fff;border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 2px 10px rgba(15,23,42,0.06)}',
-    '.pkg-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:12px}',
+    '.pkg-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:10px}',
     '.pkg-name{font-size:20px;font-weight:700}',
     '.pkg-id{font-size:12px;color:#64748b;margin-top:2px}',
     '.badge{font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;background:#e8f5e9;color:#1b5e20;white-space:nowrap}',
     '.badge.exp{background:#ffebee;color:#b71c1c}',
-    '.slot{border:1px solid #e2e8f0;border-radius:12px;padding:12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px}',
+    '.hint{font-size:12px;color:#64748b;margin:0 0 8px}',
+    '.slot{border:1.5px solid #e2e8f0;border-radius:13px;padding:12px 13px;margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;gap:12px;cursor:pointer;transition:background .12s,border-color .12s;user-select:none}',
+    '.slot.selected{border-color:#0f766e;background:#f0fdfa}',
+    '.slot.disabled{opacity:.5;cursor:not-allowed;background:#f8fafc}',
     '.slot-title{font-weight:600;font-size:15px}',
     '.slot-meta{font-size:13px;color:#475569;margin-top:3px}',
-    '.bar{height:5px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:6px;width:140px;max-width:100%}',
+    '.bar{height:5px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:6px;width:150px;max-width:100%}',
     '.bar-fill{height:100%;background:#0f766e;border-radius:999px}',
-    'button,.btn-link{border:0;border-radius:11px;font-size:14px;font-weight:600;padding:11px 14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}',
-    '.btn-primary{background:#0f766e;color:#fff;min-width:92px}',
+    '.check{width:28px;height:28px;border-radius:999px;border:2px solid #cbd5e1;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;color:transparent;flex-shrink:0;background:#fff}',
+    '.slot.selected .check{border-color:#0f766e;background:#0f766e;color:#fff}',
+    '.slot.disabled .check{border-color:#e2e8f0;background:#f1f5f9}',
+    '.combo-bar{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 12px;align-items:center}',
+    '.combo-label{font-size:12px;color:#64748b;margin-right:2px}',
+    '.pill{border:1px solid #cbd5e1;background:#f8fafc;color:#1e293b;border-radius:999px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}',
+    '.pill.active{border-color:#0f766e;background:#ccfbf1;color:#115e59}',
+    'button,.btn-link{border:0;border-radius:12px;font-size:14px;font-weight:600;padding:11px 14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}',
+    '.btn-primary{background:#0f766e;color:#fff;width:100%;padding:13px 16px;font-size:15px}',
     '.btn-primary:disabled{background:#cbd5e1;color:#64748b;cursor:not-allowed}',
     '.btn-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}',
-    '.btn-sec{background:#eef2f6;color:#1e293b;flex:1;min-width:120px;font-size:13px;padding:10px}',
+    '.btn-sec{background:#eef2f6;color:#1e293b;flex:1;min-width:105px;font-size:13px;padding:10px}',
     '.btn-warn{background:#fff3cd;color:#854d0e;width:100%;margin-bottom:10px}',
-    '.btn-danger{background:#fee2e2;color:#991b1b;flex:1;min-width:120px;font-size:13px;padding:10px}',
+    '.btn-danger{background:#fee2e2;color:#991b1b;flex:1;min-width:105px;font-size:13px;padding:10px}',
     '.sms-box{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:14px;padding:14px;margin-bottom:14px}',
     '.sms-pre{white-space:pre-wrap;font-size:13px;background:#fff;border-radius:10px;padding:10px;border:1px solid #d1fae5;margin:10px 0;line-height:1.4}',
     '.btn-sms{background:#007aff;color:#fff;width:100%;padding:13px;font-size:16px;margin-bottom:8px}',
@@ -976,7 +1086,43 @@ function renderMobileApp_(initialToken) {
     '<div id="mainArea"><div class="card">Loading packages...</div></div>',
     '<script>',
     'var TOKEN = ' + safeToken + ';',
+    'var STATE = null;',
+    'var SELECTED = {};',
+    'var BUSY = false;',
     'function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/\'/g,"&#39;");}',
+    'function shortName(name){',
+    '  var n=String(name||"").trim();',
+    '  if(/^her\\s/i.test(n)) return "Her";',
+    '  if(/^his\\s/i.test(n)) return "His";',
+    '  return n.replace(/\\s+massage$/i,"") || n;',
+    '}',
+    'function getPkgCombos(p){',
+    '  if(p.isExpired) return [];',
+    '  var av=[];',
+    '  for(var i=0;i<p.slots.length;i++){if(p.slots[i].left>0)av.push(p.slots[i]);}',
+    '  if(av.length<2) return [];',
+    '  var out=[];',
+    '  for(var a=0;a<av.length;a++){',
+    '    for(var b=a+1;b<av.length;b++){',
+    '      out.push({label:shortName(av[a].name)+" + "+shortName(av[b].name),nums:[av[a].num,av[b].num]});',
+    '    }',
+    '  }',
+    '  if(av.length===3){',
+    '    out.push({label:"All 3",nums:[av[0].num,av[1].num,av[2].num]});',
+    '  }',
+    '  return out;',
+    '}',
+    'function getSelNums(pkgId){',
+    '  var map=SELECTED[pkgId]||{};',
+    '  var out=[];',
+    '  [1,2,3].forEach(function(n){if(map[n])out.push(n);});',
+    '  return out;',
+    '}',
+    'function sameNums(a,b){',
+    '  if(a.length!==b.length) return false;',
+    '  for(var i=0;i<a.length;i++){if(a[i]!==b[i])return false;}',
+    '  return true;',
+    '}',
     'function showAlert(msg){document.getElementById("alertArea").innerHTML=msg?("<div class=\\"alert\\">"+esc(msg)+"</div>"):"";}',
     'function showSms(res){',
     '  if(!res||res.send_sms!=="yes"){document.getElementById("smsArea").innerHTML="";return;}',
@@ -990,69 +1136,133 @@ function renderMobileApp_(initialToken) {
     '  document.getElementById("copyBtn").onclick=function(){if(navigator.clipboard){navigator.clipboard.writeText(res.message);this.textContent="Copied!";}};',
     '  window.scrollTo({top:0,behavior:"smooth"});',
     '}',
-    'function runCmd(cmd,confirmText){',
+    'function runCmd(cmd,confirmText,clickedBtn){',
+    '  if(BUSY) return;',
     '  if(confirmText && !confirm(confirmText)) return;',
+    '  BUSY=true;',
     '  showAlert("");',
+    '  if(clickedBtn){clickedBtn.textContent="Saving...";}',
     '  var btns=document.querySelectorAll("button");for(var i=0;i<btns.length;i++)btns[i].disabled=true;',
     '  google.script.run.withSuccessHandler(function(res){',
-    '    if(res.ok==="yes"){showSms(res);}else{showAlert(res.alert||"Action blocked.");}',
+    '    BUSY=false;',
+    '    if(res.ok==="yes"){SELECTED={};showSms(res);}else{showAlert(res.alert||"Action blocked.");}',
     '    loadState();',
     '  }).withFailureHandler(function(err){',
+    '    BUSY=false;',
     '    showAlert("Error: "+(err&&err.message?err.message:err));loadState();',
     '  }).webExecute(TOKEN,cmd);',
     '}',
+    'function renderPackages(){',
+    '  if(!STATE) return;',
+    '  document.getElementById("title").textContent=STATE.studioName;',
+    '  var html="";',
+    '  if(!STATE.packages.length){html="<div class=\\"card\\">No active packages found in the Packages tab.</div>";}',
+    '  STATE.packages.forEach(function(p){',
+    '    var selNums=getSelNums(p.id);',
+    '    var selMap=SELECTED[p.id]||{};',
+    '    html+="<div class=\\"card\\">";',
+    '    html+="<div class=\\"pkg-head\\"><div><div class=\\"pkg-name\\">"+esc(p.client)+"</div><div class=\\"pkg-id\\">"+esc(p.id)+" • "+esc(p.phone)+"</div></div>";',
+    '    html+="<div class=\\"badge"+(p.isExpired?" exp":"")+"\\">"+(p.isExpired?"Expired ":"Valid through ")+esc(p.expStr)+"</div></div>";',
+    '    if(p.dueReminder){',
+    '      html+="<button class=\\"btn-warn\\" data-cmd=\\"send_due_reminder|"+esc(p.id)+"|0\\" data-confirm=\\"Prepare "+esc(p.dueReminder.label)+" SMS for "+esc(p.client)+"?\\">Reminder Due: Send "+esc(p.dueReminder.label)+" SMS</button>";',
+    '    }',
+    '    if(!p.isExpired){html+="<div class=\\"hint\\">Tap 1 or more services (or a combo), then press Log:</div>";}',
+    '    p.slots.forEach(function(s){',
+    '      var pct=s.total>0?Math.round((s.left/s.total)*100):0;',
+    '      var dis=(p.isExpired||s.left<=0);',
+    '      var isSel=(!dis && !!selMap[s.num]);',
+    '      var cls="slot"+(dis?" disabled":(isSel?" selected":""));',
+    '      html+="<div role=\\"button\\" tabindex=\\"0\\" class=\\""+cls+"\\" data-toggle-pkg=\\""+esc(p.id)+"\\" data-toggle-slot=\\""+s.num+"\\">"+',
+    '        "<div><div class=\\"slot-title\\">"+esc(s.name)+"</div>"+',
+    '        "<div class=\\"slot-meta\\">"+s.left+" of "+s.total+" left ("+s.used+" used)</div>"+',
+    '        "<div class=\\"bar\\"><div class=\\"bar-fill\\" style=\\"width:"+pct+"%\\"></div></div></div>"+',
+    '        "<div class=\\"check\\">"+(isSel?"&#10003;":"")+"</div></div>";',
+    '    });',
+    '    var combos=getPkgCombos(p);',
+    '    if(combos.length){',
+    '      html+="<div class=\\"combo-bar\\"><span class=\\"combo-label\\">Combos:</span>";',
+    '      combos.forEach(function(c){',
+    '        var active=sameNums(selNums,c.nums)?" active":"";',
+    '        html+="<button type=\\"button\\" class=\\"pill"+active+"\\" data-combo-pkg=\\""+esc(p.id)+"\\" data-combo-nums=\\""+c.nums.join(",")+"\\">"+esc(c.label)+"</button>";',
+    '      });',
+    '      html+="</div>";',
+    '    }',
+    '    var logBtnLabel="Select services above";',
+    '    var logDisabled=" disabled";',
+    '    var logCmd="";',
+    '    if(!p.isExpired && selNums.length>0){',
+    '      var selSlots=p.slots.filter(function(s){return !!selMap[s.num];});',
+    '      if(selSlots.length===1){',
+    '        logBtnLabel="Log & Send SMS ("+selSlots[0].name+")";',
+    '      }else if(selSlots.length===3){',
+    '        logBtnLabel="Log & Send SMS (All 3)";',
+    '      }else{',
+    '        var shortList=selSlots.map(function(s){return shortName(s.name);}).join(" + ");',
+    '        logBtnLabel="Log & Send SMS ("+shortList+")";',
+    '      }',
+    '      logDisabled="";',
+    '      logCmd="log|"+p.id+"|"+selNums.join(",");',
+    '    }',
+    '    html+="<button type=\\"button\\" class=\\"btn-primary\\""+logDisabled+(logCmd?(" data-cmd=\\""+esc(logCmd)+"\\""):"")+">"+esc(logBtnLabel)+"</button>";',
+    '    html+="<div class=\\"btn-row\\">";',
+    '    html+="<button type=\\"button\\" class=\\"btn-sec\\" data-cmd=\\"balance|"+esc(p.id)+"|0\\">Balance SMS</button>";',
+    '    html+="<button type=\\"button\\" class=\\"btn-sec\\" data-cmd=\\"welcome|"+esc(p.id)+"|0\\" data-confirm=\\"Send 6-month Welcome & Terms SMS to "+esc(p.client)+"?\\">Welcome (6-Mo)</button>";',
+    '    if(p.lastVisit){',
+    '      html+="<button type=\\"button\\" class=\\"btn-danger\\" data-cmd=\\"undo|"+esc(p.id)+"|0\\" data-confirm=\\"Undo "+esc(p.lastVisit.label)+" ("+esc(p.lastVisit.service)+")?\\">Undo "+esc(p.lastVisit.label)+"</button>";',
+    '    }',
+    '    html+="</div></div>";',
+    '  });',
+    '  if(STATE.recentLogs&&STATE.recentLogs.length){',
+    '    html+="<div class=\\"card\\"><div style=\\"font-weight:700;margin-bottom:8px\\">Recent Activity</div>";',
+    '    STATE.recentLogs.forEach(function(l){',
+    '      var cls=l.status==="VOID"?" void":"";',
+    '      html+="<div class=\\"log-item"+cls+"\\"><div><strong>"+esc(l.ref)+"</strong> "+esc(l.event)+(l.session!=="-"?(" ("+esc(l.session)+")"):"")+"<div class=\\"muted\\">"+esc(l.client)+" • "+esc(l.when)+"</div></div><div class=\\"muted\\">"+esc(l.status)+"</div></div>";',
+    '    });',
+    '    html+="</div>";',
+    '  }',
+    '  document.getElementById("mainArea").innerHTML=html;',
+    '}',
     'document.getElementById("mainArea").addEventListener("click",function(ev){',
+    '  if(BUSY) return;',
+    '  var comboBtn=ev.target.closest("button[data-combo-pkg]");',
+    '  if(comboBtn){',
+    '    var cPkg=comboBtn.getAttribute("data-combo-pkg");',
+    '    var nums=comboBtn.getAttribute("data-combo-nums").split(",").map(function(x){return parseInt(x,10);});',
+    '    if(sameNums(getSelNums(cPkg),nums)){',
+    '      SELECTED[cPkg]={};',
+    '    }else{',
+    '      var next={};nums.forEach(function(n){next[n]=true;});SELECTED[cPkg]=next;',
+    '    }',
+    '    renderPackages();',
+    '    return;',
+    '  }',
+    '  var slotEl=ev.target.closest("div[data-toggle-pkg]");',
+    '  if(slotEl && !slotEl.classList.contains("disabled")){',
+    '    var tPkg=slotEl.getAttribute("data-toggle-pkg");',
+    '    var tSlot=parseInt(slotEl.getAttribute("data-toggle-slot"),10);',
+    '    if(!SELECTED[tPkg]) SELECTED[tPkg]={};',
+    '    SELECTED[tPkg][tSlot]=!SELECTED[tPkg][tSlot];',
+    '    renderPackages();',
+    '    return;',
+    '  }',
     '  var btn=ev.target.closest("button[data-cmd]");',
     '  if(!btn||btn.disabled) return;',
-    '  runCmd(btn.getAttribute("data-cmd"),btn.getAttribute("data-confirm")||"");',
+    '  runCmd(btn.getAttribute("data-cmd"),btn.getAttribute("data-confirm")||"",btn);',
     '});',
     'function renderTokenPrompt(msg){',
     '  showAlert(msg||"");',
     '  document.getElementById("mainArea").innerHTML="<div class=\\"card\\"><div style=\\"font-weight:700\\">Enter Secret Token</div>"+',
     '    "<div class=\\"muted\\" style=\\"margin-top:4px\\">Find it in Settings -> Secret Token (cell B2)</div>"+',
     '    "<input id=\\"tokIn\\" placeholder=\\"Paste token here\\" value=\\""+esc(TOKEN)+"\\">"+',
-    '    "<button class=\\"btn-primary\\" style=\\"width:100%\\" id=\\"tokBtn\\">Open Panel</button></div>";',
+    '    "<button class=\\"btn-primary\\" id=\\"tokBtn\\">Open Panel</button></div>";',
     '  document.getElementById("tokBtn").onclick=function(){TOKEN=document.getElementById("tokIn").value.trim();loadState();};',
     '}',
     'function loadState(){',
     '  if(!TOKEN){renderTokenPrompt("");return;}',
     '  google.script.run.withSuccessHandler(function(st){',
     '    if(!st||st.ok!=="yes"){renderTokenPrompt(st?st.alert:"Unauthorized");return;}',
-    '    document.getElementById("title").textContent=st.studioName;',
-    '    var html="";',
-    '    if(!st.packages.length){html="<div class=\\"card\\">No active packages found in the Packages tab.</div>";}',
-    '    st.packages.forEach(function(p){',
-    '      html+="<div class=\\"card\\">";',
-    '      html+="<div class=\\"pkg-head\\"><div><div class=\\"pkg-name\\">"+esc(p.client)+"</div><div class=\\"pkg-id\\">"+esc(p.id)+" • "+esc(p.phone)+"</div></div>";',
-    '      html+="<div class=\\"badge"+(p.isExpired?" exp":"")+"\\">"+(p.isExpired?"Expired ":"Valid through ")+esc(p.expStr)+"</div></div>";',
-    '      if(p.dueReminder){',
-    '        html+="<button class=\\"btn-warn\\" data-cmd=\\"send_due_reminder|"+esc(p.id)+"|0\\" data-confirm=\\"Prepare "+esc(p.dueReminder.label)+" SMS for "+esc(p.client)+"?\\">Reminder Due: Send "+esc(p.dueReminder.label)+" SMS</button>";',
-    '      }',
-    '      p.slots.forEach(function(s){',
-    '        var pct=s.total>0?Math.round((s.left/s.total)*100):0;',
-    '        var disabled=(p.isExpired||s.left<=0)?" disabled":"";',
-    '        html+="<div class=\\"slot\\"><div><div class=\\"slot-title\\">"+esc(s.name)+"</div>"+',
-    '          "<div class=\\"slot-meta\\">"+s.left+" of "+s.total+" left ("+s.used+" used)</div>"+',
-    '          "<div class=\\"bar\\"><div class=\\"bar-fill\\" style=\\"width:"+pct+"%\\"></div></div></div>"+',
-    '          "<button class=\\"btn-primary\\""+disabled+" data-cmd=\\"log|"+esc(p.id)+"|"+s.num+"\\" data-confirm=\\"Log 1 "+esc(s.name)+" for "+esc(p.client)+"?\\">+1 Log</button></div>";',
-    '      });',
-    '      html+="<div class=\\"btn-row\\">";',
-    '      html+="<button class=\\"btn-sec\\" data-cmd=\\"balance|"+esc(p.id)+"|0\\">Balance SMS</button>";',
-    '      html+="<button class=\\"btn-sec\\" data-cmd=\\"welcome|"+esc(p.id)+"|0\\" data-confirm=\\"Send 6-month Welcome & Terms SMS to "+esc(p.client)+"?\\">Welcome (6-Mo)</button>";',
-    '      if(p.lastVisit){',
-    '        html+="<button class=\\"btn-danger\\" data-cmd=\\"undo|"+esc(p.id)+"|0\\" data-confirm=\\"Undo "+esc(p.lastVisit.ref)+" ("+esc(p.lastVisit.service)+")?\\">Undo "+esc(p.lastVisit.ref)+"</button>";',
-    '      }',
-    '      html+="</div></div>";',
-    '    });',
-    '    if(st.recentLogs&&st.recentLogs.length){',
-    '      html+="<div class=\\"card\\"><div style=\\"font-weight:700;margin-bottom:8px\\">Recent Activity</div>";',
-    '      st.recentLogs.forEach(function(l){',
-    '        var cls=l.status==="VOID"?" void":"";',
-    '        html+="<div class=\\"log-item"+cls+"\\"><div><strong>"+esc(l.ref)+"</strong> "+esc(l.event)+(l.session!=="-"?(" ("+esc(l.session)+")"):"")+"<div class=\\"muted\\">"+esc(l.client)+" • "+esc(l.when)+"</div></div><div class=\\"muted\\">"+esc(l.status)+"</div></div>";',
-    '      });',
-    '      html+="</div>";',
-    '    }',
-    '    document.getElementById("mainArea").innerHTML=html;',
+    '    STATE=st;',
+    '    renderPackages();',
     '  }).withFailureHandler(function(err){',
     '    showAlert("Connection error: "+(err&&err.message?err.message:err));',
     '  }).webGetState(TOKEN);',
@@ -1198,18 +1408,37 @@ function getLastActiveVisitMap_() {
   var map = {};
   if (!logSheet || logSheet.getLastRow() < 2) return map;
 
-  var rows = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 10).getValues();
+  var rows = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 12).getValues();
+  var activeByPkg = {};
   rows.forEach(function (r) {
     var status = String(r[L_COL.STATUS - 1] || '').trim().toUpperCase();
     var slotNum = Number(r[L_COL.SLOT_NUM - 1]);
     if (status !== 'ACTIVE' || slotNum < 1 || slotNum > 3) return;
     var pkgId = String(r[L_COL.PKG_ID - 1] || '').trim();
     if (!pkgId) return;
-    map[pkgId] = {
+    if (!activeByPkg[pkgId]) activeByPkg[pkgId] = [];
+    activeByPkg[pkgId].push({
       ref: String(r[L_COL.REF - 1]),
-      service: String(r[L_COL.EVENT - 1])
-    };
+      service: String(r[L_COL.EVENT - 1]),
+      comboTag: extractComboTag_(r[L_COL.NOTES - 1])
+    });
   });
+
+  for (var pkgId in activeByPkg) {
+    var list = activeByPkg[pkgId];
+    var last = list[list.length - 1];
+    var group = last.comboTag
+      ? list.filter(function (x) { return x.comboTag === last.comboTag; })
+      : [last];
+    var refs = group.map(function (x) { return x.ref; });
+    var services = group.map(function (x) { return x.service; });
+    map[pkgId] = {
+      ref: refs.join(', '),
+      label: refs.join('+'),
+      service: services.join(' + '),
+      count: group.length
+    };
+  }
   return map;
 }
 
@@ -1265,7 +1494,53 @@ function findRecentDuplicate_(pkgId, slotNum, now, dupMinutes) {
   return null;
 }
 
-function nextLogRef_() {
+function parseSlotNums_(raw) {
+  var parts = String(raw || '').split(',');
+  var seen = {};
+  var out = [];
+  for (var i = 0; i < parts.length; i++) {
+    var n = parseInt(parts[i], 10);
+    if (n >= 1 && n <= 3 && !seen[n]) {
+      seen[n] = true;
+      out.push(n);
+    }
+  }
+  out.sort(function (a, b) { return a - b; });
+  return out;
+}
+
+function shortSlotLabel_(name) {
+  var n = String(name || '').trim();
+  if (/^her\s/i.test(n)) return 'Her';
+  if (/^his\s/i.test(n)) return 'His';
+  return n.replace(/\s+massage$/i, '') || n;
+}
+
+function buildSlotCombos_(availSlots) {
+  var out = [];
+  for (var a = 0; a < availSlots.length; a++) {
+    for (var b = a + 1; b < availSlots.length; b++) {
+      out.push({
+        label: shortSlotLabel_(availSlots[a].name) + ' + ' + shortSlotLabel_(availSlots[b].name),
+        nums: [availSlots[a].num, availSlots[b].num]
+      });
+    }
+  }
+  if (availSlots.length === 3) {
+    out.push({
+      label: 'All 3 (' + availSlots.map(function (s) { return shortSlotLabel_(s.name); }).join(' + ') + ')',
+      nums: [availSlots[0].num, availSlots[1].num, availSlots[2].num]
+    });
+  }
+  return out;
+}
+
+function extractComboTag_(notes) {
+  var m = String(notes || '').match(/Combo:\s*([#\d+]+)/);
+  return m ? m[1] : '';
+}
+
+function nextLogRefNum_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var logSheet = ss.getSheetByName(SHEET_LOG);
   var lastRow = logSheet.getLastRow();
@@ -1280,9 +1555,17 @@ function nextLogRef_() {
       }
     }
   }
-  var s = String(maxNum + 1);
+  return maxNum + 1;
+}
+
+function formatRefNum_(num) {
+  var s = String(num);
   while (s.length < 3) s = '0' + s;
   return '#' + s;
+}
+
+function nextLogRef_() {
+  return formatRefNum_(nextLogRefNum_());
 }
 
 function formatSnapshot_(slots) {
